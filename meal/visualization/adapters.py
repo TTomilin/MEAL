@@ -29,6 +29,8 @@ def _grid_tokens(maze_crop: np.ndarray, ids: Ids) -> List[List["Tile"]]:
                 row.append(Tile.COUNTER)
             elif t == ids.onion_pile:
                 row.append(Tile.ONION_DISPENSER)
+            elif t == ids.tomato_pile:
+                row.append(Tile.TOMATO_DISPENSER)
             elif t == ids.plate_pile:
                 row.append(Tile.DISH_DISPENSER)
             elif t == ids.pot:
@@ -49,13 +51,17 @@ def _held_from_inventory(inv_val: int, ids: Ids) -> Tuple[Optional["Obj"], Optio
     """Map env inventory integer → (held obj, ingredients)."""
     if inv_val == ids.empty:
         return None, None
-    if inv_val == ids.onion:
+    if inv_val in (ids.onion, ids.onion_chopped):  # chopped ingredients use the raw sprites
         return Obj.ONION, None
     if inv_val == ids.plate:
         return Obj.PLATE, None
-    if inv_val == ids.dish:
-        # Plate with onion soup
-        return Obj.DISH, (Obj.ONION, Obj.ONION, Obj.ONION)
+    if inv_val in (ids.tomato, ids.tomato_chopped):
+        return Obj.TOMATO, None
+    soups = {ids.dish: 0, ids.dish_1t: 1, ids.dish_2t: 2, ids.dish_3t: 3}
+    if inv_val in soups:
+        # Plate with soup: 3 ingredients, the given number of them tomatoes
+        t = soups[inv_val]
+        return Obj.DISH, (Obj.ONION,) * (3 - t) + (Obj.TOMATO,) * t
     # Fallback: unknown items treated as none
     return None, None
 
@@ -116,6 +122,8 @@ def _pots_from_state(maze_crop: np.ndarray, env_state, pot_full: int, pot_empty:
     Note: maze_crop is already cropped to visible region; adjust coordinates accordingly if needed.
     """
     pots: List[PotState] = []
+    # tomato recipes keep a pot's tomatoes in channel 1 (otherwise it holds the pot colour)
+    tomato_mode = bool((maze_crop[..., 0] == Ids().tomato_pile).any())
     H, W = maze_crop.shape[:2]
 
     # Prefer explicit positions
@@ -128,7 +136,8 @@ def _pots_from_state(maze_crop: np.ndarray, env_state, pot_full: int, pot_empty:
             x, y = int(p[0]), int(p[1])
             if 0 <= y < H and 0 <= x < W:
                 status = int(maze_crop[y, x, 2])
-                pots.append(PotState(pos=(x, y), status=status, full=pot_full, empty=pot_empty))
+                tomatoes = int(maze_crop[y, x, 1]) if tomato_mode else 0
+                pots.append(PotState(pos=(x, y), status=status, full=pot_full, empty=pot_empty, tomatoes=tomatoes))
         return pots
 
     # Fallback: scan for POT by channel 0; status from channel 2
@@ -150,12 +159,16 @@ def _loose_items_from_grid(maze_crop: np.ndarray, ids: Ids) -> List[Tuple["Obj",
     for y in range(H):
         for x in range(W):
             t = int(maze_crop[y, x, 0])
-            if t == ids.onion:
+            if t in (ids.onion, ids.onion_chopped):
                 out.append((Obj.ONION, (x, y)))
             elif t == ids.plate:
                 out.append((Obj.PLATE, (x, y)))
             elif t == ids.dish:
                 out.append((Obj.DISH, (x, y)))
+            elif t in (ids.tomato, ids.tomato_chopped):
+                out.append((Obj.TOMATO, (x, y)))
+            elif t in (ids.dish_1t, ids.dish_2t, ids.dish_3t):
+                out.append(({ids.dish_1t: Obj.DISH_1T, ids.dish_2t: Obj.DISH_2T, ids.dish_3t: Obj.DISH_3T}[t], (x, y)))
     return out
 
 

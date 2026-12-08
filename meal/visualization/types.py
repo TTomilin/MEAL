@@ -66,6 +66,11 @@ class Obj(Enum):
     PLATE = "plate";
     DISH = "dish";
     SOUP = "soup"
+    TOMATO = "tomato"
+    # loose soups with tomatoes (a held soup is DISH with held_ingredients instead)
+    DISH_1T = "dish_1t"
+    DISH_2T = "dish_2t"
+    DISH_3T = "dish_3t"
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +342,7 @@ class PotState:
     status: int
     full: int = 20
     empty: int = 23
+    tomatoes: int = 0  # tomatoes among the pot's ingredients (tomato recipes only)
 
     # --------- state predicates ---------
     @property
@@ -370,9 +376,13 @@ class PotState:
         if self.is_empty:
             return 0
         if self.is_cooking or self.is_ready:
-            return 3
+            return 3 - int(self.tomatoes)
         # filling region: map [full..empty) -> (3..0], but cap to [0..3]
-        return max(0, min(3, self.empty - self.status))
+        return int(max(0, min(3, self.empty - self.status) - self.tomatoes))
+
+    @property
+    def num_tomatoes(self) -> int:
+        return 0 if self.is_empty else int(self.tomatoes)
 
     @property
     def cook_progress(self) -> float:
@@ -406,7 +416,7 @@ class PotState:
     # --------- utils ---------
     def with_status(self, status: int) -> "PotState":
         """Return a copy with a different status (keeps validation semantics)."""
-        return PotState(self.pos, status, self.full, self.empty)
+        return PotState(self.pos, status, self.full, self.empty, self.tomatoes)
 
     def to_dict(self) -> dict:
         """Handy for HUD/export layers."""
@@ -420,6 +430,7 @@ class PotState:
             "is_filling": self.is_filling,
             "is_empty": self.is_empty,
             "num_onions": self.num_onions,
+            "num_tomatoes": self.num_tomatoes,
             "cook_progress": self.cook_progress,
         }
 
@@ -447,6 +458,14 @@ class Ids:
     pot: int = 8
     dish: int = 9
     agent: int = 10
+    tomato: int = 11
+    tomato_pile: int = 12
+    dish_1t: int = 13
+    dish_2t: int = 14
+    dish_3t: int = 15
+    board: int = 16
+    onion_chopped: int = 17
+    tomato_chopped: int = 18
 
 
 @dataclass(frozen=True)

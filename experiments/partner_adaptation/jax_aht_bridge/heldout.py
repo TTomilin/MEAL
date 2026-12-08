@@ -19,9 +19,11 @@ NORMALISATION = ("jax-aht performance_bounds: NormReturn = (base_return - lo) / 
 
 class AhtEvalOvercooked(AhtDynamicsOvercooked):
 
-    def __init__(self, layout, layout_name: str = "", max_steps: int = AHT_EVAL_STEPS):
-        super().__init__(layout=layout, layout_name=layout_name, random_reset=False, max_steps=max_steps)
-        self._aht = MealOvercookedAHT(layout, random_reset=True, random_obj_state=False, max_steps=max_steps)
+    def __init__(self, layout, layout_name: str = "", max_steps: int = AHT_EVAL_STEPS, **meal_kwargs):
+        super().__init__(layout=layout, layout_name=layout_name, random_reset=False, max_steps=max_steps,
+                         **meal_kwargs)
+        self._aht = MealOvercookedAHT(layout, random_reset=True, random_obj_state=False, max_steps=max_steps,
+                                      **meal_kwargs)
 
     def reset(self, key):
         k_meal, k_rand = jax.random.split(key)
@@ -30,8 +32,8 @@ class AhtEvalOvercooked(AhtDynamicsOvercooked):
         return self.get_obs(state), state
 
 
-def make_aht_eval_env(layout, layout_name: str = "") -> LogWrapper:
-    return LogWrapper(AhtEvalOvercooked(layout, layout_name))
+def make_aht_eval_env(layout, layout_name: str = "", **meal_kwargs) -> LogWrapper:
+    return LogWrapper(AhtEvalOvercooked(layout, layout_name, **meal_kwargs))
 
 
 def normalised_return(base_return: float, bounds: Optional[Dict[str, Any]]) -> Optional[float]:

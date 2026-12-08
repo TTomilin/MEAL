@@ -62,13 +62,15 @@ ACTIONS_ARE_IDENTITY = bool((JAXMARL_ACTION_TO_MEAL == np.arange(NUM_ACTIONS)).a
 
 
 def meal_obs_to_jaxmarl(obs: jnp.ndarray, height: int | None = None, width: int | None = None) -> jnp.ndarray:
+    """Reorder MEAL's orientation channels to JaxMARL's. Channels past the first 26 (order mode) pass through."""
     if OBS_IS_IDENTITY:
         return obs
-    flat = obs.shape[-1] != 26
+    flat = obs.shape[-1] not in (26, 28)
     if flat:
         assert height is not None and width is not None, "flattened obs needs height and width"
-        obs = obs.reshape(obs.shape[:-1] + (height, width, 26))
-    out = jnp.take(obs, jnp.asarray(MEAL_TO_JAXMARL_OBS_CHANNELS), axis=-1)
+        obs = obs.reshape(obs.shape[:-1] + (height, width, obs.shape[-1] // (height * width)))
+    gather = np.concatenate([MEAL_TO_JAXMARL_OBS_CHANNELS, np.arange(26, obs.shape[-1], dtype=np.int32)])
+    out = jnp.take(obs, jnp.asarray(gather), axis=-1)
     return out.reshape(out.shape[:-3] + (-1,)) if flat else out
 
 

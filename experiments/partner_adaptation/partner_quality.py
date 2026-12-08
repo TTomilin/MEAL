@@ -38,7 +38,7 @@ from experiments.partner_adaptation.partner_agents.overcooked.planner_variants i
 from experiments.results.crossplay import largest_all_different
 from meal import make_env
 from meal.env.overcooked.common import OBJECT_TO_INDEX
-from meal.env.overcooked.layouts.presets import overcooked_layouts
+from meal.env.overcooked.layouts.resolve import resolve_layout
 from meal.wrappers.logging import LogWrapper
 
 HELPFUL_RATIO = 0.8
@@ -145,7 +145,7 @@ def _make_rollout(env, planner_policy, counterpart, steps):
 
 
 def run_layout(layout_name: str, cfg: QualityConfig) -> Dict:
-    layout = overcooked_layouts[layout_name]
+    layout = resolve_layout(layout_name)
     env = _make_quality_env(layout, layout_name, cfg.steps, cfg.env_dynamics)
     planner_policy = OvercookedPlannerPolicyWrapper(layout)
     keys = jax.random.split(jax.random.PRNGKey(cfg.seed), cfg.episodes)
@@ -320,7 +320,7 @@ def run_planner_screen(layout_name: str, episodes: int, out_dir, steps: int = 40
     grid = list(grid) if grid is not None else build_planner_grid()
     names = [name for name, _ in grid]
     overrides = [override for _, override in grid]
-    layout = overcooked_layouts[layout_name]
+    layout = resolve_layout(layout_name)
     env = _make_quality_env(layout, layout_name, steps, env_dynamics)
     policy = OvercookedPlannerPolicyWrapper(layout)
     keys = jax.random.split(jax.random.PRNGKey(seed), episodes)

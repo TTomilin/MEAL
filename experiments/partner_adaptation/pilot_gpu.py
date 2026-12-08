@@ -272,9 +272,9 @@ def preflight(opts) -> int:
         import jax
         import numpy as np
         from meal import make_env
-        from meal.env.overcooked.layouts.presets import overcooked_layouts
+        from meal.env.overcooked.layouts.resolve import resolve_layout
         bank = select_partner_bank(opts.layout, "", None)
-        env = make_env("overcooked", layout=overcooked_layouts[opts.layout])
+        env = make_env("overcooked", layout=resolve_layout(opts.layout))
         obs_dim = int(np.prod(env.observation_space().shape))
         partners = load_partners(bank, obs_dim)
         obs, _ = env.reset(jax.random.PRNGKey(0))

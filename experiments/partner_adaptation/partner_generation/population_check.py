@@ -13,7 +13,7 @@ import numpy as np
 
 from experiments.partner_adaptation.partner_agents.agent_interface import ActorWithConditionalCriticPolicy
 from meal import make_env
-from meal.env.overcooked.layouts.presets import overcooked_layouts
+from meal.env.overcooked.layouts.resolve import resolve_layout
 from meal.wrappers.logging import LogWrapper
 
 MEMBER_RE = re.compile(r"^params_seed(\d+)_agent(\d+)\.pt$")
@@ -147,8 +147,7 @@ def check_population(
 ) -> PopulationReport:
     """Evaluate every confederate against each saved BR and an untrained MLP baseline."""
     gen_dir = Path(gen_dir)
-    if layout not in overcooked_layouts:
-        raise ValueError(f"unknown layout {layout!r}; available: {sorted(overcooked_layouts)}")
+    resolve_layout(layout)  # fail fast on an unknown layout name
     if episodes < 1 or steps < 1:
         raise ValueError("episodes and steps must both be positive")
     config = _load_config(gen_dir)
@@ -178,7 +177,7 @@ def check_population(
     if has_br and not expected_keys.issubset(br_members):
         raise ValueError(f"{gen_dir}: missing BR checkpoints for members {sorted(expected_keys - br_members.keys())}")
 
-    env = LogWrapper(make_env("overcooked", layout=overcooked_layouts[layout], max_steps=steps))
+    env = LogWrapper(make_env("overcooked", layout=resolve_layout(layout), max_steps=steps))
     obs_dim = int(np.prod(env.observation_space().shape))
     policy = ActorWithConditionalCriticPolicy(
         action_dim=env.action_space(env.agents[1]).n,

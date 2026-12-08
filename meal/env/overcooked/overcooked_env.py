@@ -15,6 +15,15 @@ from meal.env.overcooked.common import (
     OBJECT_INDEX_TO_VEC,
     DIR_TO_VEC,
     EVENT_NAMES,
+    TOMATO_EVENT_NAMES,
+    ORDER_EVENT_NAMES,
+    CHOP_EVENT_NAMES,
+    CHOPPED_BY_BOARD_ITEM,
+    RECIPE_NAMES,
+    DISH_BY_TOMATOES,
+    IS_DISH,
+    NUM_RECIPES,
+    SOUP_TOMATOES,
     make_overcooked_map)
 from meal.env.overcooked.generation.layout_generator import generate_layout
 from meal.env.overcooked.layouts.presets import overcooked_layouts as layouts
@@ -65,6 +74,7 @@ class State:
     pot_empty_status: int
     pot_full_status: int
     max_onions_in_pot: int
+    order: chex.Array = None  # order mode only: number of tomatoes in the recipe currently ordered
 
 
 POT_READY_STATUS = 0
@@ -91,8 +101,33 @@ class Overcooked(MultiAgentEnv):
             cook_time: int = 20,
             random_pot_size: bool = False,
             random_cook_time: bool = False,
+            tomatoes: bool = None,
+            recipe_rewards: Tuple[float, ...] = None,
+            orders: Tuple[str, ...] = None,
+            wrong_order_reward: float = 0.0,
+            chopping: bool = None,
+            chop_steps: int = 3,
             **env_kwargs
     ):
+        """
+        tomatoes: enable tomatoes and mixed recipes. ``None`` (default) enables them exactly when the layout has a
+            tomato pile (``tomato_pile_idx``). A pot then cooks any 3 ingredients; the soup's recipe is its number of
+            tomatoes (3o, 2o1t, 1o2t, 3t), held as a distinct dish object. Pot tiles store the number of tomatoes
+            in maze channel 1. Without tomatoes the environment is unchanged.
+        recipe_rewards: delivery reward per recipe, indexed by number of tomatoes (default 20 for every recipe).
+        orders: order mode (needs tomatoes): the recipes that can be ordered, e.g. ``("2o1t", "1o2t")``. One order is
+            open at a time, drawn uniformly from ``orders`` at reset and again after every delivery. Agents see it
+            in two extra observation layers (26: onions, 27: tomatoes in the ordered recipe, over the whole grid). A soup of the ordered recipe pays its ``recipe_rewards`` entry; any other
+            soup pays ``wrong_order_reward`` and does not count as a soup in ``info["soups"]``. ``None`` uses the
+            layout's ``order_tomatoes`` if it has one (``-orders`` layout names), else no orders.
+        chopping: ingredients must be chopped before they go into a pot. ``None`` (default) enables it exactly when
+            the layout has cutting boards (``board_idx``, 'C' in the grid). A raw onion or tomato is put on an empty
+            board, chopped with ``chop_steps`` interacts by an empty-handed agent, then taken off as a chopped
+            ingredient; pots then accept only chopped ingredients. Board tiles keep their item (0 none, 1 onion,
+            2 tomato) in maze channel 1 and the chops so far in channel 2. Six observation layers are appended
+            (after the order layers): boards, onion on a board, tomato on a board, chops so far, chopped onions,
+            chopped tomatoes (on counters or held).
+        """
         super().__init__(num_agents=num_agents)
         self.max_pots = max_pots
         self.max_goals = max_goals
@@ -161,6 +196,53 @@ class Overcooked(MultiAgentEnv):
         self.random_pot_size = random_pot_size
         self.random_cook_time = random_cook_time
 
+        has_tomato_pile = len(self.layout.get("tomato_pile_idx", ())) > 0
+        self.tomatoes = has_tomato_pile if tomatoes is None else bool(tomatoes)
+        if self.tomatoes and not has_tomato_pile:
+            raise ValueError("tomatoes=True needs a layout with a tomato pile ('T' in the grid)")
+        if has_tomato_pile and not self.tomatoes:
+            raise ValueError("this layout has a tomato pile; it cannot be used with tomatoes=False")
+        if self.tomatoes and random_pot_size:
+            raise ValueError("recipes are 3-ingredient soups; random_pot_size is not supported with tomatoes")
+        if recipe_rewards is not None and not self.tomatoes:
+            raise ValueError("recipe_rewards needs tomatoes")
+        recipe_rewards = (DELIVERY_REWARD,) * NUM_RECIPES if recipe_rewards is None else tuple(recipe_rewards)
+        if len(recipe_rewards) != NUM_RECIPES:
+            raise ValueError(f"recipe_rewards needs {NUM_RECIPES} values (by number of tomatoes), got {recipe_rewards}")
+        self.recipe_rewards = jnp.asarray(recipe_rewards, jnp.float32)
+        self.event_names = EVENT_NAMES + (TOMATO_EVENT_NAMES if self.tomatoes else ())
+
+        if orders is None and "order_tomatoes" in self.layout:  # e.g. a '...-tomato-bal-orders' layout
+            orders = tuple(RECIPE_NAMES[int(t)] for t in np.asarray(self.layout["order_tomatoes"]))
+        self.order_mode = orders is not None
+        if self.order_mode:
+            if not self.tomatoes:
+                raise ValueError("orders need tomatoes (a layout with a tomato pile)")
+            unknown = [o for o in orders if o not in RECIPE_NAMES]
+            if unknown or len(orders) == 0:
+                raise ValueError(f"orders must be recipes from {RECIPE_NAMES}, got {orders}")
+            self.orders = jnp.asarray([RECIPE_NAMES.index(o) for o in orders], jnp.int32)
+            self.wrong_order_reward = float(wrong_order_reward)
+            self.event_names = self.event_names + ORDER_EVENT_NAMES
+            self.env_layers += 2
+            self.obs_channels += 2
+            self.obs_shape = (self.width, self.height, self.obs_channels)
+
+        has_boards = len(self.layout.get("board_idx", ())) > 0
+        self.chopping = has_boards if chopping is None else bool(chopping)
+        if self.chopping and not has_boards:
+            raise ValueError("chopping=True needs a layout with cutting boards ('C' in the grid)")
+        if has_boards and not self.chopping:
+            raise ValueError("this layout has cutting boards; it cannot be used with chopping=False")
+        if self.chopping and random_pot_size:
+            raise ValueError("random_pot_size is not supported with chopping")
+        self.chop_steps = int(chop_steps)
+        if self.chopping:
+            self.event_names = self.event_names + CHOP_EVENT_NAMES
+            self.env_layers += 6
+            self.obs_channels += 6
+            self.obs_shape = (self.width, self.height, self.obs_channels)
+
     # ─────────────────────────  observation  ──────────────────────
 
     def _pos_layers(self, state: State) -> chex.Array:
@@ -214,6 +296,13 @@ class Overcooked(MultiAgentEnv):
 
         Urgency:
         25. Urgency. The entire layer is 1 there are 40 or fewer remaining time steps. 0 otherwise
+
+        Order mode only (28 channels):
+        26. number of onions in the ordered recipe (whole layer)
+        27. number of tomatoes in the ordered recipe (whole layer)
+
+        Chopping only (6 more channels, after the order layers if any): cutting boards, onion on a board, tomato
+        on a board, chops so far on a board, chopped onions, chopped tomatoes (on counters or held)
         """
         H, W = self.height, self.width
         maze = state.maze_map  # (H,W,3)
@@ -233,6 +322,16 @@ class Overcooked(MultiAgentEnv):
                           * pot_mask + state.max_onions_in_pot * dish_mask)
 
         pot_cook_time = pot_status * (pot_status < state.pot_full_status)
+        if self.tomatoes:
+            dish_mask = IS_DISH[obj]
+            filling = pot_status >= state.pot_full_status
+            pot_tomatoes = maze[:, :, 1].astype(jnp.int32) * pot_mask
+            dish_tomatoes = SOUP_TOMATOES[obj] * dish_mask
+            tomatoes_in_pot = pot_tomatoes * filling
+            onions_in_pot = onions_in_pot - tomatoes_in_pot
+            tomatoes_in_soup = pot_tomatoes * ~filling + dish_tomatoes
+            onions_in_soup = (MAX_ONIONS_IN_POT - pot_tomatoes) * ~filling * pot_mask \
+                + (MAX_ONIONS_IN_POT - dish_tomatoes) * dish_mask
         soup_ready = pot_mask * (pot_status == POT_READY_STATUS) + dish_mask
         urgency = jnp.ones_like(obj, jnp.uint8) * ((self.max_steps - state.time) < URGENCY_CUTOFF)
 
@@ -255,25 +354,54 @@ class Overcooked(MultiAgentEnv):
                 jnp.sum(agent_inv_items, 0) == OBJECT_TO_INDEX["dish"]) * state.max_onions_in_pot * jnp.sum(pos_layers,
                                                                                                             0)
 
+        if self.tomatoes:
+            held = jnp.sum(agent_inv_items, 0)
+            on_agent = jnp.sum(pos_layers, 0)
+            soup_ready_with_inv = soup_ready + IS_DISH[held] * on_agent
+            onions_in_soup_with_inv = onions_in_soup + IS_DISH[held] * (MAX_ONIONS_IN_POT - SOUP_TOMATOES[held]) * on_agent
+            tomatoes_in_soup_with_inv = tomatoes_in_soup + SOUP_TOMATOES[held] * on_agent
+            tomato_layers = dict(
+                pile=(obj_with_inv == OBJECT_TO_INDEX["tomato_pile"]).astype(jnp.uint8),
+                in_pot=tomatoes_in_pot.astype(jnp.uint8),
+                in_soup=tomatoes_in_soup_with_inv.astype(jnp.uint8),
+                loose=(obj_with_inv == OBJECT_TO_INDEX["tomato"]).astype(jnp.uint8))
+        else:
+            tomato_layers = {k: jnp.zeros_like(obj, jnp.uint8) for k in ("pile", "in_pot", "in_soup", "loose")}
+
         # Rebuild env_layers with agent inventory
         env_layers_with_inv = jnp.stack([
             pot_mask.astype(jnp.uint8),  # 10
             (obj_with_inv == OBJECT_TO_INDEX["wall"]).astype(jnp.uint8),
             (obj_with_inv == OBJECT_TO_INDEX["onion_pile"]).astype(jnp.uint8),
-            jnp.zeros_like(obj, jnp.uint8),  # tomato‐pile (unused)
+            tomato_layers["pile"],  # tomato pile (zero without tomatoes)
             (obj_with_inv == OBJECT_TO_INDEX["plate_pile"]).astype(jnp.uint8),
             (obj_with_inv == OBJECT_TO_INDEX["goal"]).astype(jnp.uint8),  # 15
             onions_in_pot.astype(jnp.uint8),
-            jnp.zeros_like(obj, jnp.uint8),  # tomatoes in pot (unused)
+            tomato_layers["in_pot"],  # tomatoes in pot
             onions_in_soup_with_inv.astype(jnp.uint8),
-            jnp.zeros_like(obj, jnp.uint8),  # tomatoes in soup (unused)
+            tomato_layers["in_soup"],  # tomatoes in soup
             pot_cook_time.astype(jnp.uint8),  # 20
             soup_ready_with_inv.astype(jnp.uint8),
             (obj_with_inv == OBJECT_TO_INDEX["plate"]).astype(jnp.uint8),
             (obj_with_inv == OBJECT_TO_INDEX["onion"]).astype(jnp.uint8),
-            jnp.zeros_like(obj, jnp.uint8),  # tomatoes (unused)
+            tomato_layers["loose"],  # tomatoes
             urgency.astype(jnp.uint8),  # 25
         ], axis=0)  # → (16,H,W)
+        if self.order_mode:
+            order_layers = jnp.stack([jnp.full_like(obj, MAX_ONIONS_IN_POT - state.order, jnp.uint8),
+                                      jnp.full_like(obj, state.order, jnp.uint8)])
+            env_layers_with_inv = jnp.concatenate([env_layers_with_inv, order_layers], axis=0)
+        if self.chopping:
+            board = obj == OBJECT_TO_INDEX["board"]
+            item = maze[:, :, 1] * board
+            chop_layers = jnp.stack([
+                board.astype(jnp.uint8),
+                (item == 1).astype(jnp.uint8),
+                (item == 2).astype(jnp.uint8),
+                (maze[:, :, 2] * board).astype(jnp.uint8),
+                (obj_with_inv == OBJECT_TO_INDEX["onion_chopped"]).astype(jnp.uint8),
+                (obj_with_inv == OBJECT_TO_INDEX["tomato_chopped"]).astype(jnp.uint8)])
+            env_layers_with_inv = jnp.concatenate([env_layers_with_inv, chop_layers], axis=0)
 
         # Generic n-agent observation structure
         views: Dict[str, chex.Array] = {}
@@ -391,8 +519,10 @@ class Overcooked(MultiAgentEnv):
         # ---------------------------------------------------------------------
         # interactions – sequential scan
         # ---------------------------------------------------------------------
+        order_keys = jax.random.split(key, self.num_agents)
+
         def body(carry, idx):
-            maze, inv, rew, shaped, soups, events = carry
+            maze, inv, rew, shaped, soups, events, order = carry
             # only process when the agent actually pressed INTERACT
             maze_new, inv_i, r_i, s_i, events_i = lax.cond(
                 action[idx] == Actions.interact,
@@ -400,27 +530,31 @@ class Overcooked(MultiAgentEnv):
                     maze, state.wall_map, fwd_pos_all,
                     inv, idx, state.agent_pos, agent_pos,
                     agent_dir_idx, state.pot_pos,
-                    state.pot_empty_status, state.pot_full_status),
+                    state.pot_empty_status, state.pot_full_status, order),
                 # no-op branch
-                lambda _: (maze, inv[idx], 0., 0., jnp.zeros(len(EVENT_NAMES), jnp.float32)),
+                lambda _: (maze, inv[idx], 0., 0., jnp.zeros(len(self.event_names), jnp.float32)),
                 operand=None,
             )
             inv = inv.at[idx].set(inv_i)
             rew = rew.at[idx].add(r_i)
             shaped = shaped.at[idx].set(s_i)
-            # Calculate soups delivered by this agent
-            soups_delivered = r_i / DELIVERY_REWARD
-            soups = soups.at[idx].set(soups_delivered)
+            # Soups delivered by this agent (the "deliveries" event; in order mode only soups of the ordered recipe)
+            soup_event = self.event_names.index("order_deliveries" if self.order_mode else "deliveries")
+            soups = soups.at[idx].set(events_i[soup_event])
             events = events.at[idx].set(events_i)
-            return (maze_new, inv, rew, shaped, soups, events), None
+            if self.order_mode:  # a delivery closes the order, opens a new one
+                delivered = events_i[EVENT_NAMES.index("deliveries")] > 0
+                order = jnp.where(delivered, jax.random.choice(order_keys[idx], self.orders), order)
+            return (maze_new, inv, rew, shaped, soups, events, order), None
 
         init_carry = (state.maze_map, state.agent_inv,
                       jnp.zeros((self.num_agents,), jnp.float32),
                       jnp.zeros((self.num_agents,), jnp.float32),
                       jnp.zeros((self.num_agents,), jnp.float32),
-                      jnp.zeros((self.num_agents, len(EVENT_NAMES)), jnp.float32))
+                      jnp.zeros((self.num_agents, len(self.event_names)), jnp.float32),
+                      state.order)
 
-        (maze_map, agent_inv, reward, shaped_r, soups_delivered, events), _ = lax.scan(
+        (maze_map, agent_inv, reward, shaped_r, soups_delivered, events, order), _ = lax.scan(
             body, init_carry, jnp.arange(self.num_agents))
 
         # ─── tick every pot exactly once per env-step ────────────────────────
@@ -462,6 +596,7 @@ class Overcooked(MultiAgentEnv):
             agent_inv=agent_inv,
             maze_map=maze_map,
             terminal=False,
+            order=order,
         )
         return new_state, reward, shaped_r, soups_delivered, events
 
@@ -622,6 +757,17 @@ class Overcooked(MultiAgentEnv):
         plate_pile_idx = layout.get("plate_pile_idx")
         plate_pile_pos = jnp.array([plate_pile_idx % width, plate_pile_idx // width], dtype=jnp.uint32).transpose()
 
+        tomato_pile_pos = None
+        if self.tomatoes:
+            tomato_pile_idx = jnp.asarray(layout.get("tomato_pile_idx"))
+            tomato_pile_pos = jnp.array([tomato_pile_idx % width, tomato_pile_idx // width],
+                                        dtype=jnp.uint32).transpose()
+
+        board_pos = None
+        if self.chopping:
+            board_idx = jnp.asarray(layout.get("board_idx"))
+            board_pos = jnp.array([board_idx % width, board_idx // width], dtype=jnp.uint32).transpose()
+
         pot_idx = layout.get("pot_idx")
         raw_pot_pos = jnp.stack([pot_idx % width, pot_idx // width], axis=1).astype(jnp.uint32)
         n_pots = raw_pot_pos.shape[0]
@@ -655,7 +801,12 @@ class Overcooked(MultiAgentEnv):
             plate_pos,
             dish_pos,
             num_agents=self.num_agents,
+            tomato_pile_pos=tomato_pile_pos,
+            board_pos=board_pos,
         )
+        if self.tomatoes:
+            # pot tiles keep their number of tomatoes in channel 1 (start empty: onion-only random states)
+            maze_map = maze_map.at[raw_pot_pos[:, 1], raw_pot_pos[:, 0], 1].set(0)
 
         # agent inventory (empty by default, can be randomized)
         key, subkey = jax.random.split(key)
@@ -664,6 +815,11 @@ class Overcooked(MultiAgentEnv):
         random_agent_inv = jax.random.choice(subkey, possible_items, shape=(num_agents,), replace=True)
         agent_inv = random_reset * random_agent_inv + \
                     (1 - random_reset) * jnp.full((num_agents,), OBJECT_TO_INDEX['empty'])
+
+        order = None
+        if self.order_mode:
+            key, key_order = jax.random.split(key)
+            order = jax.random.choice(key_order, self.orders)
 
         state = State(
             agent_pos=agent_pos,
@@ -682,6 +838,7 @@ class Overcooked(MultiAgentEnv):
             pot_empty_status=pot_empty_status,
             max_onions_in_pot=max_onions_in_pot,
             pot_full_status=pot_full_status,
+            order=order,
         )
 
         obs = self.get_obs(state)
@@ -701,6 +858,7 @@ class Overcooked(MultiAgentEnv):
             pot_pos: chex.Array,
             pot_empty_status: chex.Array,
             pot_full_status: chex.Array,
+            order: chex.Array = None,
     ) -> Tuple[chex.Array, int, float, float, chex.Array]:
         """Assume agent took interact actions. Result depends on what agent is facing and what it is holding."""
 
@@ -716,6 +874,8 @@ class Overcooked(MultiAgentEnv):
         # Booleans depending on what the object is
         object_is_pile = jnp.logical_or(object_on_table == OBJECT_TO_INDEX["plate_pile"],
                                         object_on_table == OBJECT_TO_INDEX["onion_pile"])
+        if self.tomatoes:
+            object_is_pile = object_is_pile | (object_on_table == OBJECT_TO_INDEX["tomato_pile"])
         object_is_pot = jnp.array(object_on_table == OBJECT_TO_INDEX["pot"])
         object_is_goal = jnp.array(object_on_table == OBJECT_TO_INDEX["goal"])
         object_is_agent = jnp.array(object_on_table == OBJECT_TO_INDEX["agent"])
@@ -723,6 +883,12 @@ class Overcooked(MultiAgentEnv):
             jnp.logical_or(object_on_table == OBJECT_TO_INDEX["plate"], object_on_table == OBJECT_TO_INDEX["onion"]),
             object_on_table == OBJECT_TO_INDEX["dish"]
         )
+        if self.tomatoes:
+            object_is_pickable = object_is_pickable | (object_on_table == OBJECT_TO_INDEX["tomato"]) \
+                | IS_DISH[object_on_table]
+        if self.chopping:
+            object_is_pickable = object_is_pickable | (object_on_table == OBJECT_TO_INDEX["onion_chopped"]) \
+                | (object_on_table == OBJECT_TO_INDEX["tomato_chopped"])
         # Whether the object in front is counter space that the agent can drop on.
         is_table = jnp.logical_and(wall_map.at[fwd_pos[1], fwd_pos[0]].get(), ~object_is_pot)
 
@@ -738,9 +904,20 @@ class Overcooked(MultiAgentEnv):
         holding_onion = jnp.array(object_in_inv == OBJECT_TO_INDEX["onion"])
         holding_plate = jnp.array(object_in_inv == OBJECT_TO_INDEX["plate"])
         holding_dish = jnp.array(object_in_inv == OBJECT_TO_INDEX["dish"])
+        holding_tomato = jnp.array(False)
+        holding_ingredient = holding_onion
+        if self.tomatoes:
+            holding_tomato = jnp.array(object_in_inv == OBJECT_TO_INDEX["tomato"])
+            holding_ingredient = holding_onion | holding_tomato
+            holding_dish = IS_DISH[object_in_inv]
+            pot_tomatoes = maze_object_on_table[1].astype(jnp.int32)
+        if self.chopping:  # pots take only chopped ingredients
+            holding_onion = jnp.array(object_in_inv == OBJECT_TO_INDEX["onion_chopped"])
+            holding_tomato = jnp.array(object_in_inv == OBJECT_TO_INDEX["tomato_chopped"]) & self.tomatoes
+            holding_ingredient = holding_onion | holding_tomato
 
         # Interactions with pot. 3 cases: add onion if missing, collect soup if ready, do nothing otherwise
-        case_1 = (pot_status > pot_full_status) * holding_onion * object_is_pot
+        case_1 = (pot_status > pot_full_status) * holding_ingredient * object_is_pot
         case_2 = (pot_status == POT_READY_STATUS) * holding_plate * object_is_pot
         case_3 = (pot_status > POT_READY_STATUS) * (pot_status <= pot_full_status) * object_is_pot
         else_case = ~case_1 * ~case_2 * ~case_3
@@ -755,9 +932,13 @@ class Overcooked(MultiAgentEnv):
             + case_2 * pot_empty_status \
             + case_3 * pot_status \
             + else_case * pot_status
+        soup_dish = OBJECT_TO_INDEX["dish"]
+        if self.tomatoes:
+            soup_dish = jnp.asarray(DISH_BY_TOMATOES)[jnp.clip(pot_tomatoes, 0, NUM_RECIPES - 1)]
+            new_pot_tomatoes = jnp.where(case_2, 0, pot_tomatoes + case_1 * holding_tomato)
         new_object_in_inv = \
             case_1 * OBJECT_TO_INDEX["empty"] \
-            + case_2 * OBJECT_TO_INDEX["dish"] \
+            + case_2 * soup_dish \
             + case_3 * object_in_inv \
             + else_case * object_in_inv
 
@@ -808,6 +989,29 @@ class Overcooked(MultiAgentEnv):
             + successful_pickup * (object_on_table == OBJECT_TO_INDEX["plate_pile"]) * OBJECT_TO_INDEX["plate"] \
             + successful_pickup * (object_on_table == OBJECT_TO_INDEX["onion_pile"]) * OBJECT_TO_INDEX["onion"] \
             + successful_drop * OBJECT_TO_INDEX["empty"]
+        if self.tomatoes:
+            new_object_in_inv = new_object_in_inv \
+                + successful_pickup * (object_on_table == OBJECT_TO_INDEX["tomato_pile"]) * OBJECT_TO_INDEX["tomato"]
+
+        board_events = []
+        if self.chopping:
+            object_is_board = object_on_table == OBJECT_TO_INDEX["board"]
+            board_item = maze_object_on_table[1].astype(jnp.int32)
+            chops = maze_object_on_table[2].astype(jnp.int32)
+            raw_item = jnp.where(object_in_inv == OBJECT_TO_INDEX["onion"], 1,
+                                 jnp.where(object_in_inv == OBJECT_TO_INDEX["tomato"], 2, 0))
+            board_place = object_is_board & (board_item == 0) & (raw_item > 0)
+            board_chop = object_is_board & inv_is_empty & (board_item > 0) & (chops < self.chop_steps)
+            board_take = object_is_board & inv_is_empty & (board_item > 0) & (chops >= self.chop_steps)
+            new_object_in_inv = jnp.where(
+                board_place, OBJECT_TO_INDEX["empty"],
+                jnp.where(board_take, jnp.asarray(CHOPPED_BY_BOARD_ITEM)[board_item], new_object_in_inv))
+            new_board_item = jnp.where(board_place, raw_item, jnp.where(board_take, 0, board_item))
+            new_chops = jnp.where(board_place | board_take, 0, chops + board_chop)
+            board_vec = jnp.array([OBJECT_TO_INDEX["board"], 0, 0], dtype=maze_map.dtype)
+            board_vec = board_vec.at[1].set(new_board_item.astype(maze_map.dtype)).at[2].set(
+                new_chops.astype(maze_map.dtype))
+            board_events = [board_place, board_chop, board_take]
 
         # A drop is successful if the the agent was holding something and now it is not
         drop_occurred = (object_in_inv != OBJECT_TO_INDEX["empty"]) & (new_object_in_inv == OBJECT_TO_INDEX["empty"])
@@ -836,23 +1040,43 @@ class Overcooked(MultiAgentEnv):
         inventory = new_object_in_inv
 
         # Apply changes to maze
+        new_pot_vec = OBJECT_INDEX_TO_VEC[new_object_on_table].at[-1].set(new_pot_status)
+        if self.tomatoes:
+            new_pot_vec = new_pot_vec.at[1].set(new_pot_tomatoes.astype(new_pot_vec.dtype))
         new_maze_object_on_table = \
-            object_is_pot * OBJECT_INDEX_TO_VEC[new_object_on_table].at[-1].set(new_pot_status) \
+            object_is_pot * new_pot_vec \
             + ~object_is_pot * ~object_is_agent * OBJECT_INDEX_TO_VEC[new_object_on_table] \
             + object_is_agent * maze_object_on_table
+
+        if self.chopping:
+            new_maze_object_on_table = jnp.where(object_is_board, board_vec, new_maze_object_on_table)
 
         maze_map = maze_map.at[fwd_pos[1], fwd_pos[0], :].set(new_maze_object_on_table)
 
         # Reward of 20 for a soup delivery
         reward = jnp.array(successful_delivery, dtype=float) * DELIVERY_REWARD
+        onion_into_pot = case_1
+        extra_events = []
+        if self.tomatoes:
+            reward = jnp.array(successful_delivery, dtype=float) * self.recipe_rewards[SOUP_TOMATOES[object_in_inv]]
+            onion_into_pot = case_1 * holding_onion
+            picking_up_tomato = (object_on_table == OBJECT_TO_INDEX["tomato_pile"]) | (
+                object_on_table == OBJECT_TO_INDEX["tomato"])
+            extra_events = [successful_pickup * picking_up_tomato, case_1 * holding_tomato]
+        if self.order_mode:
+            right_order = SOUP_TOMATOES[object_in_inv] == order
+            reward = jnp.where(right_order, reward, successful_delivery * self.wrong_order_reward)
+            extra_events.append(successful_delivery * right_order)
+        extra_events += board_events
         events = jnp.stack([
             successful_pickup * picking_up_onion,
-            case_1,
+            onion_into_pot,
             has_picked_up_plate,
             case_2,
             successful_delivery,
             successfully_dropped_object,
             successful_pickup * object_is_pickable,
+            *extra_events,
         ]).astype(jnp.float32)
         return maze_map, inventory, reward, shaped_reward, events
 

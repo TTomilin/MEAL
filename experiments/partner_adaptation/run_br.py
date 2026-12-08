@@ -25,11 +25,12 @@ from experiments.continual.ewc import EWC
 from experiments.continual.ft import FT
 from experiments.continual.l2 import L2
 from experiments.continual.mas import MAS
-from meal.env.overcooked.layouts.presets import overcooked_layouts
+from meal.env.overcooked.layouts.resolve import resolve_layout
 from meal.env.overcooked.max_soup_calculator import calculate_max_soup
 from meal import make_env
 from meal.wrappers.logging import LogWrapper
 from experiments.partner_adaptation.partner_agents.agent_interface import MLPActorCriticPolicyCL
+from experiments.partner_adaptation.concord import Concord, ConcordActorCritic
 from experiments.partner_adaptation.partner_agents.overcooked.agent_policy_wrappers import OvercookedIndependentPolicyWrapper, \
     OvercookedOnionPolicyWrapper, OvercookedPlatePolicyWrapper, OvercookedRandomPolicyWrapper, \
     OvercookedStaticPolicyWrapper
@@ -79,6 +80,7 @@ class TrainConfig:
     # "meal" = MEAL's Overcooked (fixed start cells, MEAL collision rule);
     # "aht" = jax-aht dynamics (random start cells, JaxMARL collision rule).
     env_dynamics: str = "meal"
+    cook_time: Optional[int] = None  # pot cook time; None = the env default (20)
 
     reward_shaping_horizon: float = 2.5e7
     ego_reward: str = "team"  # "team" or "own" deliveries as the ego's sparse reward
@@ -122,6 +124,7 @@ class TrainConfig:
     # CONTINUAL LEARNING PARAMETERS
     # ═══════════════════════════════════════════════════════════════════════════
     cl_method: Optional[str] = None
+    ego_arch: str = "mlp"  # "mlp" (MEAL actor-critic) or "concord" (hypernetwork actor, use with cl_method concord)
     reg_coef: Optional[float] = None
     use_task_id: bool = True
     use_multihead: bool = True
@@ -258,6 +261,14 @@ def validate_config(config: TrainConfig):
         problems.append("eval_current_every must be >= 0 (0 disables current-partner evaluation)")
     if config.ego_reward not in ("team", "own"):
         problems.append(f"ego_reward must be 'team' or 'own', got {config.ego_reward!r}")
+    if (str(config.cl_method).lower() == "concord") != (config.ego_arch == "concord"):
+        problems.append("cl_method concord and ego_arch concord go together (got cl_method="
+                        f"{config.cl_method!r}, ego_arch={config.ego_arch!r})")
+    if config.ego_arch == "concord" and config.use_task_id != config.use_multihead:
+        problems.append("ego_arch concord: use_task_id and use_multihead must agree (task-incremental: both; "
+                        "domain-incremental: neither)")
+    if config.ego_arch not in ("mlp", "concord"):
+        problems.append(f"ego_arch must be 'mlp' or 'concord', got {config.ego_arch!r}")
     if config.env_dynamics not in ENV_DYNAMICS:
         problems.append(f"env_dynamics must be one of {ENV_DYNAMICS}, got {config.env_dynamics!r}")
     if config.aht_heldout_eval not in AHT_HELDOUT_EVAL:
@@ -342,6 +353,10 @@ def resolve_run(config: TrainConfig) -> Resolved:
         config_dict.pop("stage_order")
     if config.env_dynamics == "meal":  # omit so pre-env_dynamics fingerprints still match
         config_dict.pop("env_dynamics")
+    if config.ego_arch == "mlp":  # omit so pre-ego_arch fingerprints still match
+        config_dict.pop("ego_arch")
+    if config.cook_time is None:  # omit so pre-cook_time fingerprints still match
+        config_dict.pop("cook_time")
     if config.schedule == "interleaved" and config.reward_shaping_horizon > len(identities) * config.total_timesteps:
         raise ValueError(f"invalid configuration:\n  reward_shaping_horizon={config.reward_shaping_horizon:g} exceeds "
                          f"the whole interleaved run ({len(identities)} partners x {config.total_timesteps:g} "
@@ -388,6 +403,8 @@ def build_cl_method(config):
             config.reg_coef = 1e9
         elif config.cl_method.lower() == "l2":
             config.reg_coef = 1e7
+        elif config.cl_method.lower() == "concord":
+            config.reg_coef = 2.0  # reg_beta of Concord's bash/train_CL_Concord.sh
 
     method_map = dict(
         ewc=EWC(mode=config.importance_mode, decay=config.importance_decay),
@@ -396,6 +413,7 @@ def build_cl_method(config):
         ft=FT(),
         agem=AGEM(memory_size=config.agem_memory_size, sample_size=config.agem_sample_size),
         er_ace=ERACE(memory_size=config.agem_memory_size, sample_size=config.agem_sample_size),
+        concord=Concord(0, 0, 0, config.use_task_id),  # sizes are set in `execute` once the env is built
     )
     if config.cl_method.lower() not in method_map:
         raise ValueError(f"Unknown continual learning method: {config.cl_method}")
@@ -405,11 +423,12 @@ def build_cl_method(config):
 
 def make_train_env(config, layout_name: str, agent_stats: bool = False):
     """Training/eval Overcooked for this run: MEAL defaults, or jax-aht dynamics when requested."""
+    extra = {} if config.cook_time is None else {"cook_time": int(config.cook_time)}
     if config.env_dynamics == "aht":
         from experiments.partner_adaptation.jax_aht_bridge.heldout import AhtEvalOvercooked
-        env = AhtEvalOvercooked(config.layout["layout"], layout_name, max_steps=config.num_steps)
+        env = AhtEvalOvercooked(config.layout["layout"], layout_name, max_steps=config.num_steps, **extra)
     else:
-        env = make_env(config.env_name, **config.layout, max_steps=config.num_steps)
+        env = make_env(config.env_name, **config.layout, max_steps=config.num_steps, **extra)
     return LogWrapper(env, agent_stats=agent_stats)
 
 
@@ -425,13 +444,18 @@ def ego_arch_key(config):
         int(config.num_layers),
         bool(config.use_task_id),
         bool(config.use_layer_norm),
+        str(config.ego_arch),
     )
 
 
 def build_ego_network(config, action_dim: int):
     """Actor-critic module for the learning ego; architecture follows `config`."""
-    ac_cls = CNNActorCritic if config.use_cnn else MLPActorCritic
     seq_length = config.num_population_partners + config.num_heuristic_partners
+    if config.ego_arch == "concord":
+        if config.use_cnn:
+            raise ValueError("ego_arch concord is feed-forward over flat observations; use_cnn is not supported")
+        return ConcordActorCritic(action_dim, seq_length, use_task_id=config.use_task_id, activation=config.activation)
+    ac_cls = CNNActorCritic if config.use_cnn else MLPActorCritic
     return ac_cls(
         action_dim, config.activation, seq_length, config.use_multihead,
         config.shared_backbone, config.hidden_size, config.num_layers, config.use_task_id,
@@ -514,7 +538,7 @@ def execute(config: TrainConfig) -> RunResult:
             eval_current_events=0, eval_episodes=0, eval_env_steps=0, importance_env_steps=0))
 
         if config.layout_name != "":
-            layout_dict = {"layout": overcooked_layouts[config.layout_name]}
+            layout_dict = {"layout": resolve_layout(config.layout_name)}
         else:
             layouts = read_layouts(config)
             layout_dict = {"layout": frozendict_from_layout_repr(
@@ -586,7 +610,11 @@ def execute(config: TrainConfig) -> RunResult:
         # Initialize continual learning state if CL method is specified
         cl_state = None
         if cl is not None:
-            cl_state = init_cl_state(ego_params, config.regularize_critic, not config.use_multihead, cl, config)
+            if getattr(cl, "name", None) == "concord":
+                cl.configure(obs_dim, len(env.action_set), seq_length, config.use_task_id)
+                cl_state = cl.init_state(ego_params)
+            else:
+                cl_state = init_cl_state(ego_params, config.regularize_critic, not config.use_multihead, cl, config)
 
             # Initialize AGEM memory if using AGEM or ER-ACE
             if config.cl_method.lower() in ("agem", "er_ace"):

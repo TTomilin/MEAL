@@ -446,21 +446,21 @@ def _flat_shapes(tree) -> Dict[str, Tuple[int, ...]]:
 
 
 def _imported_policy(rec: ImportedPartnerRecord, obs_dim: int, action_dim: int):
-    from meal.env.overcooked.layouts.presets import overcooked_layouts
+    from meal.env.overcooked.layouts.resolve import resolve_layout
     if rec.kind == "concord":
         from experiments.partner_adaptation.partner_agents.overcooked.concord_cnn import ConcordCNNPolicy
-        layout = overcooked_layouts[rec.layout]
+        layout = resolve_layout(rec.layout)
         return ConcordCNNPolicy(height=layout["height"], width=layout["width"], test_mode=rec.test_mode)
     try:
         if rec.kind == "bc_proxy":
             from experiments.partner_adaptation.partner_agents.overcooked.bc_proxy_wrapper import BCProxyPolicy
-            layout = overcooked_layouts[rec.layout]
+            layout = resolve_layout(rec.layout)
             return BCProxyPolicy(rec.layout, layout["height"], layout["width"], num_pots=len(layout["pot_idx"]),
                                  num_goals=len(layout["goal_idx"]), test_mode=rec.test_mode)
         from experiments.partner_adaptation.jax_aht_bridge.policies import JaxMarlCompatPolicy, make_jaxaht_policy
     except ImportError as exc:
         raise PartnerBankError(f"partner {rec.partner_id} ({rec.label}) is a {rec.kind!r} partner: {exc}") from exc
-    layout = overcooked_layouts[rec.layout]
+    layout = resolve_layout(rec.layout)
     inner = make_jaxaht_policy(rec.actor_type, obs_dim, action_dim, pop_size=rec.population_size,
                                activation=rec.activation, fc_hidden_dim=rec.fc_hidden_dim)
     return JaxMarlCompatPolicy(inner, height=layout["height"], width=layout["width"], test_mode=rec.test_mode)
@@ -473,14 +473,14 @@ def _load_records(records, obs_dim: int, action_dim: int, cache: Dict[Any, Any])
     loaded = []
     for rec in records:
         if rec.kind == "planner":
-            from meal.env.overcooked.layouts.presets import overcooked_layouts
+            from meal.env.overcooked.layouts.resolve import is_known_layout, resolve_layout
             from experiments.partner_adaptation.partner_agents.overcooked.agent_policy_wrappers import (
                 OvercookedPlannerPolicyWrapper)
             from experiments.partner_adaptation.partner_agents.overcooked.planner_variants import planner_params
-            if rec.layout not in overcooked_layouts:
+            if not is_known_layout(rec.layout):
                 raise PartnerBankError(f"partner {rec.partner_id} ({rec.label}): unknown layout '{rec.layout}'")
             if "planner" not in cache:
-                cache["planner"] = OvercookedPlannerPolicyWrapper(overcooked_layouts[rec.layout])
+                cache["planner"] = OvercookedPlannerPolicyWrapper(resolve_layout(rec.layout))
             loaded.append(LoadedPartner(rec, cache["planner"], planner_params(rec.planner_id)))
             continue
         if rec.kind in IMPORTED_KINDS:

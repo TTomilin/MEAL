@@ -48,7 +48,7 @@ def _soup_obj_from_pot(p: PotState):
         return None
 
     # 2) pick ingredient count
-    ingred = ("onion",) * 3 if p.is_cooking or p.is_ready else tuple("onion" for _ in range(p.num_onions))
+    ingred = ("onion",) * p.num_onions + ("tomato",) * p.num_tomatoes
 
     tick = p.status if p.is_cooking else -1  # -1 hides the timer
     cook_time = p.full
@@ -81,6 +81,8 @@ def _players_from_drawable(ds: DrawableState):
         # StateVisualizer wants obj with fields: name, ingredients (for soups)
         if p.held == Obj.ONION:
             return type('MO', (), {'name': 'onion', 'ingredients': None})()
+        if p.held == Obj.TOMATO:
+            return type('MO', (), {'name': 'tomato', 'ingredients': None})()
         if p.held == Obj.PLATE:
             return type('MO', (), {'name': 'dish', 'ingredients': None})()
         if p.held in (Obj.DISH, Obj.SOUP):
@@ -104,8 +106,8 @@ def _objects_from_drawable(ds: DrawableState):
     objects = {}
     for pot in ds.pots:
         num_onions = pot.num_onions
-        if num_onions > 0:
-            ings = tuple('onion' for _ in range(num_onions))
+        if num_onions + pot.num_tomatoes > 0:
+            ings = ('onion',) * num_onions + ('tomato',) * pot.num_tomatoes
             o = type('SoupObj', (), {
                 'name': 'soup',
                 'position': pot.pos,
@@ -124,8 +126,12 @@ def _objects_from_drawable(ds: DrawableState):
         elif kind == Obj.PLATE:
             o = type('PlateObj', (), {'name': 'dish', 'position': pos, 'ingredients': None})()
             objects[f"plate_{pos[0]}_{pos[1]}"] = o
-        elif kind in (Obj.DISH, Obj.SOUP):
-            ings = ('onion', 'onion', 'onion')  # current env only makes onion soup
+        elif kind == Obj.TOMATO:
+            o = type('TomatoObj', (), {'name': 'tomato', 'position': pos, 'ingredients': None})()
+            objects[f"tomato_{pos[0]}_{pos[1]}"] = o
+        elif kind in (Obj.DISH, Obj.SOUP, Obj.DISH_1T, Obj.DISH_2T, Obj.DISH_3T):
+            t = {Obj.DISH_1T: 1, Obj.DISH_2T: 2, Obj.DISH_3T: 3}.get(kind, 0)
+            ings = ('onion',) * (3 - t) + ('tomato',) * t
             o = type('DishObj', (), {
                 'name': 'soup', 'position': pos, 'ingredients': ings,
                 'is_ready': True, '_cooking_tick': -1, 'cook_time': 20

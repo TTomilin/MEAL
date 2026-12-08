@@ -12,9 +12,11 @@ from omegaconf import OmegaConf
 
 from experiments.partner_adaptation.jax_aht_bridge import JAX_AHT_ROOT, MEAL_OVERCOOKED
 from experiments.partner_adaptation.jax_aht_bridge.hf_partners import TeammateSpec, export_population
+from meal.env.overcooked.layouts.resolve import layout_grid, resolve_layout
 
 ALGORITHMS = ("comedi", "fcp")
 CONFIG_ROOT = JAX_AHT_ROOT / "teammate_generation" / "configs"
+DEFAULT_CONFIG_LAYOUT = "coord_ring"
 
 
 class NullLogger:
@@ -45,17 +47,42 @@ def _is_float(text: str) -> bool:
     return not text.strip().lstrip("+-").isdigit()
 
 
-def algorithm_config(alg: str, layout: str, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def configured_layouts():
+    """Layouts jax-aht ships both a task config and per-algorithm configs for."""
+    tasks = {p.stem for p in (CONFIG_ROOT / "task" / "overcooked-v1").glob("*.yaml")}
+    for alg in ALGORITHMS:
+        tasks &= {p.stem for p in (CONFIG_ROOT / "algorithm" / alg / "overcooked-v1").glob("*.yaml")}
+    return sorted(tasks)
+
+
+def config_source_layout(layout: str, config_layout: str = DEFAULT_CONFIG_LAYOUT) -> str:
+    """The jax-aht layout whose configs train ``layout``: itself if jax-aht tuned it, else ``config_layout``."""
+    configured = configured_layouts()
+    if layout in configured:
+        return layout
+    resolve_layout(layout)  # unknown names fail here rather than as a missing jax-aht config
+    if config_layout not in configured:
+        raise ValueError(f"{layout!r} has no jax-aht config, and config_layout={config_layout!r} is not one of "
+                         f"the configured jax-aht layouts {configured}")
+    return config_layout
+
+
+def algorithm_config(alg: str, layout: str, overrides: Optional[Dict[str, Any]] = None,
+                     config_layout: str = DEFAULT_CONFIG_LAYOUT) -> Dict[str, Any]:
+    """jax-aht's config of ``alg`` for ``layout``. A layout jax-aht has no config for (a generated
+    ``gen-<difficulty>-<seed>`` kitchen or another MEAL preset) is trained with the hyperparameters and task
+    settings of ``config_layout``, on its own grid; ``CONFIG_LAYOUT`` in the result records which one was used."""
     if alg not in ALGORITHMS:
         raise ValueError(f"alg must be one of {ALGORITHMS}, got {alg!r}")
+    source = config_source_layout(layout, config_layout)
     base = _yaml(CONFIG_ROOT / "base_config_teammate.yaml")["algorithm"]
-    task = _yaml(CONFIG_ROOT / "task" / "overcooked-v1" / f"{layout}.yaml")
+    task = _yaml(CONFIG_ROOT / "task" / "overcooked-v1" / f"{source}.yaml")
     cfg = OmegaConf.merge(
         OmegaConf.create(_yaml(CONFIG_ROOT / "algorithm" / alg / "_base_.yaml")),
-        OmegaConf.create(_yaml(CONFIG_ROOT / "algorithm" / alg / "overcooked-v1" / f"{layout}.yaml")),
+        OmegaConf.create(_yaml(CONFIG_ROOT / "algorithm" / alg / "overcooked-v1" / f"{source}.yaml")),
         OmegaConf.create({k: v for k, v in base.items() if not isinstance(v, str) or "${" not in v}),
-        OmegaConf.create(dict(ENV_NAME=MEAL_OVERCOOKED, ENV_KWARGS=task["ENV_KWARGS"],
-                              ROLLOUT_LENGTH=task["ROLLOUT_LENGTH"], NUM_SEEDS=1)),
+        OmegaConf.create(dict(ENV_NAME=MEAL_OVERCOOKED, ENV_KWARGS=dict(task["ENV_KWARGS"], layout=layout),
+                              ROLLOUT_LENGTH=task["ROLLOUT_LENGTH"], NUM_SEEDS=1, CONFIG_LAYOUT=source)),
     )
     for key, value in (overrides or {}).items():
         OmegaConf.update(cfg, key, _parse_value(value) if isinstance(value, str) else value, merge=True)
@@ -136,12 +163,15 @@ def train(alg: str, config: Dict[str, Any], seed: int):
     return [jax.tree.map(lambda x: np.asarray(x[k]), members) for k in range(n)], actor_type, pop_size, out
 
 
-def generate(alg: str, layout: str, out_dir: str, seed: int = 0, overrides: Optional[Dict[str, Any]] = None) -> Path:
-    config = algorithm_config(alg, layout, overrides)
+def generate(alg: str, layout: str, out_dir: str, seed: int = 0, overrides: Optional[Dict[str, Any]] = None,
+             config_layout: str = DEFAULT_CONFIG_LAYOUT) -> Path:
+    config = algorithm_config(alg, layout, overrides, config_layout)
     out_dir = Path(out_dir)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FileExistsError(f"{out_dir} is not empty; choose another output directory (also for interrupted runs)")
-    print(f"{alg}: {config['NUM_ENVS']} environments, {config['NUM_UPDATES']} PPO updates"
+    print(f"{alg} on {layout}" + (f" (jax-aht configs of {config['CONFIG_LAYOUT']})"
+                                  if config["CONFIG_LAYOUT"] != layout else "")
+          + f": {config['NUM_ENVS']} environments, {config['NUM_UPDATES']} PPO updates"
           + (" per iteration" if alg == "comedi" else ""), flush=True)
     start = time.time()
     members, actor_type, pop_size, _ = train(alg, config, seed)
@@ -152,6 +182,7 @@ def generate(alg: str, layout: str, out_dir: str, seed: int = 0, overrides: Opti
                              activation=str(config.get("ACTIVATION", "tanh")),
                              fc_hidden_dim=int(config.get("FC_HIDDEN_DIM", 64)),
                              extra=dict(algorithm=alg, seed=seed, algorithm_config=config,
+                                        config_layout=config["CONFIG_LAYOUT"], layout_grid=layout_grid(layout),
                                         train_seconds=round(time.time() - start, 1)))
     print(f"wrote {len(members)} {alg} members to {out_dir}")
     return path

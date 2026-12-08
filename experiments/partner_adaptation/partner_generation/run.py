@@ -26,7 +26,7 @@ import jax
 import tyro
 import wandb
 
-from meal.env.overcooked.layouts.presets import overcooked_layouts
+from meal.env.overcooked.layouts.resolve import layout_grid, resolve_layout as resolve_layout_name
 from experiments.partner_adaptation.partner_generation.BRDiv import run_brdiv
 from experiments.partner_adaptation.partner_generation.LBRDiv import run_lbrdiv
 from experiments.partner_adaptation.partner_generation.utils import frozendict_from_layout_repr
@@ -53,7 +53,9 @@ class TrainConfig:
     env_name: str = "overcooked"
     layout_difficulty: str = "easy"
     layout_idx: int = 0
-    layout_name: str = ""  # If specified, overrides layout_idx and names the output directory
+    # If specified, overrides layout_idx and names the output directory: a MEAL preset or a generated kitchen
+    # "gen-<difficulty>-<seed>" (see meal/env/overcooked/layouts/resolve.py)
+    layout_name: str = ""
 
     rew_shaping_horizon: int = 2.5e8
     num_agents: int = 2
@@ -63,6 +65,9 @@ class TrainConfig:
     aht_total_timesteps: Optional[float] = None
     aht_num_envs: Optional[int] = None
     aht_overrides: List[str] = field(default_factory=list)  # KEY=VALUE
+    # jax-aht layout whose algorithm/task configs supply the hyperparameters when --layout-name has none of its
+    # own (generated layouts); ignored for the five jax-aht layouts
+    aht_config_layout: str = "coord_ring"
     tolerance_factor: float = 10.0
     lagrange_lr: float = 0.05
     save_br: bool = True
@@ -184,9 +189,8 @@ def interaction_counts(config: TrainConfig) -> dict:
 def resolve_layout(config: TrainConfig):
     """Returns (env kwargs, resolved layout name, source description)."""
     if config.layout_name != "":
-        if config.layout_name not in overcooked_layouts:
-            raise ValueError(f"unknown layout '{config.layout_name}'; available: {sorted(overcooked_layouts)}")
-        return {"layout": overcooked_layouts[config.layout_name]}, config.layout_name, "preset"
+        source = "generated" if layout_grid(config.layout_name) else "preset"
+        return {"layout": resolve_layout_name(config.layout_name)}, config.layout_name, source
     layouts = read_layouts(config)
     layout = frozendict_from_layout_repr(layouts[config.layout_idx]["layout"])
     return {"layout": layout}, f"{config.layout_difficulty}_{config.layout_idx}", f"{config.layouts_path}"
@@ -209,6 +213,7 @@ def write_generation_record(save_dir, config, layout_name, layout_source, status
         "confederate_seat": "agent_1" if config.alg == "lbrdiv" else "agent_0",
         "resolved_layout_name": layout_name,
         "layout_source": layout_source,
+        "layout_grid": layout_grid(layout_name) if layout_source == "generated" else None,
         "interactions": interaction_counts(config),
         "members": members or [],
         "br_members": br_members or [],
@@ -254,11 +259,12 @@ def aht_overrides(config: TrainConfig) -> dict:
 
 def generate_aht_population(config: TrainConfig) -> str:
     if not config.layout_name:
-        raise ValueError("--alg comedi/fcp needs --layout-name (jax-aht configs exist per named layout)")
+        raise ValueError("--alg comedi/fcp needs --layout-name (a preset or a generated 'gen-<difficulty>-<seed>')")
     from experiments.partner_adaptation.jax_aht_bridge.generators import generate
     save_dir = os.path.join(config.checkpoint_path,
                             f"{config.alg}_{config.layout_name}_pop{config.partner_pop_size}_gseed{config.seed}")
-    generate(config.alg, config.layout_name, save_dir, seed=config.seed, overrides=aht_overrides(config))
+    generate(config.alg, config.layout_name, save_dir, seed=config.seed, overrides=aht_overrides(config),
+             config_layout=config.aht_config_layout)
     return save_dir
 
 

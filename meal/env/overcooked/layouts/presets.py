@@ -3,7 +3,7 @@ import textwrap
 import jax.numpy as jnp
 from flax.core.frozen_dict import FrozenDict
 
-from meal.env.overcooked.common import WALL, GOAL, ONION_PILE, PLATE_PILE, POT, AGENT
+from meal.env.overcooked.common import WALL, GOAL, ONION_PILE, PLATE_PILE, POT, AGENT, TOMATO_PILE, CUTTING_BOARD
 from meal.env.overcooked.generation.layout_validator import INTERACTIVE_TILES
 
 cramped_room = {
@@ -124,9 +124,24 @@ def layout_grid_to_dict(grid):
     layout_dict["height"] = height
     layout_dict["width"] = width
 
+    # A tomato pile ('T') adds a tomato_pile_idx entry, which switches the env to tomato recipes; layouts without
+    # one keep exactly the keys above
+    if any(TOMATO_PILE in row for row in rows):
+        keys.append("tomato_pile_idx")
+        symbol_to_key[TOMATO_PILE] = "tomato_pile_idx"
+        layout_dict["tomato_pile_idx"] = []
+
+    # Cutting boards ('C') add a board_idx entry, which switches the env to chopping
+    if any(CUTTING_BOARD in row for row in rows):
+        keys.append("board_idx")
+        symbol_to_key[CUTTING_BOARD] = "board_idx"
+        layout_dict["board_idx"] = []
+
     for i, row in enumerate(rows):
         for j, obj in enumerate(row):
             flat_idx = width * i + j
+            if obj in (CUTTING_BOARD, TOMATO_PILE):  # counters agents cannot walk through
+                layout_dict["wall_idx"].append(flat_idx)
             if obj in symbol_to_key:
                 layout_dict[symbol_to_key[obj]].append(flat_idx)
 

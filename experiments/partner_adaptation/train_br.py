@@ -317,6 +317,10 @@ def run_br_training(
         elif cl.name == "ft":
             # Plain fine-tuning stores nothing, so no importance rollout is needed.
             pass
+        elif getattr(cl, "name", None) == "concord":
+            # Concord: refresh the hypernetwork-output targets of every teammate seen so far (no rollout needed)
+            cl_state = cl.update_stage(cl_state, out["final_params"], env_id_idx)
+            log.info(f"Updated Concord targets after training on partner {env_id_idx}")
         else:
             # Importance-based methods (EWC, MAS, L2): states come from rollouts where the frozen partner acts
             cache = compiled_cache if compiled_cache is not None else {}
