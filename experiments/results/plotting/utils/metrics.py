@@ -15,6 +15,7 @@ different ones to produce their published numbers:
 from typing import List, Optional, Tuple
 
 import numpy as np
+from scipy.integrate import trapezoid
 
 
 def mean_ci(series: List[float]) -> Tuple[float, float]:
@@ -63,7 +64,8 @@ def task_auc(curve: np.ndarray) -> float:
     time-averaged performance. Used by the forward-transfer calculation below."""
     curve = np.asarray(curve, dtype=float)
     if len(curve) > 1:
-        return float(np.trapz(curve) / len(curve))
+        # N equally spaced observations span N - 1 unit intervals.
+        return float(trapezoid(curve) / (len(curve) - 1))
     return float(curve[0]) if len(curve) == 1 else 0.0
 
 
@@ -98,6 +100,8 @@ def average_forward_transfer(
     ft_vals = []
     for i in range(n_tasks):
         cl_task_curve = training[i * chunk:(i + 1) * chunk]
+        if len(cl_task_curve) == 0:  # Missing training data is not a zero reward.
+            continue
         auc_cl = task_auc(cl_task_curve)
         if i >= len(baseline_curves) or baseline_curves[i] is None:
             continue
