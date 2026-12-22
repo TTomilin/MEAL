@@ -17,6 +17,11 @@ import pandas as pd
 import seaborn as sns
 from matplotlib.patches import Rectangle
 
+if __package__:
+    from .utils.metrics import task_auc
+else:  # Direct invocation from the plotting directory.
+    from utils.metrics import task_auc
+
 # Set style for better-looking plots
 plt.style.use('seaborn-v0_8')
 sns.set_palette("husl")
@@ -290,7 +295,7 @@ def plot_learning_efficiency(
             for seed, curve in data[variation][method].items():
                 if len(curve) > 0:
                     # Calculate AUC (area under curve)
-                    auc = np.trapz(curve) / len(curve)
+                    auc = task_auc(curve)
                     aucs.append(auc)
 
             for auc in aucs:
@@ -432,7 +437,7 @@ def generate_summary_report(
                 continue
 
             final_perfs = [curve[-1] for curve in curves if len(curve) > 0]
-            aucs = [np.trapz(curve) / len(curve) for curve in curves if len(curve) > 0]
+            aucs = [task_auc(curve) for curve in curves if len(curve) > 0]
 
             if final_perfs and aucs:
                 report_lines.append(f"### {method}\n")

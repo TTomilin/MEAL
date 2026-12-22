@@ -32,6 +32,7 @@ from typing import Dict, List
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.integrate import trapezoid
 from scipy.ndimage import gaussian_filter1d
 
 from experiments.results.plotting.utils import (
@@ -46,7 +47,7 @@ from experiments.results.plotting.utils.common import CRIT, load_series
 def _auc(trace: np.ndarray, sigma: float) -> float:
     if sigma > 0:
         trace = gaussian_filter1d(trace, sigma=sigma)
-    return float(np.trapz(trace))
+    return float(trapezoid(trace))
 
 
 def _palette(n: int) -> List[str]:
